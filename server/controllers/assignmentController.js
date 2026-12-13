@@ -76,6 +76,87 @@ const getOne = async (sql, params = []) => {
   return rows.length > 0 ? rows[0] : null;
 };
 
+/**
+ * 班级在册学生（拥有 student 角色、且在 user_classes 中有班级归属的用户）
+ * 优先使用 user_roles 判定角色；user_roles 表不存在时回退到 users.role
+ */
+const getClassStudentRows = async () => {
+  try {
+    return await query(
+      `SELECT DISTINCT u.studentId, u.name
+       FROM users u
+       JOIN user_classes uc ON uc.user_id = u.id
+       WHERE u.role = 'student'
+          OR EXISTS (SELECT 1 FROM user_roles ur
+                     JOIN roles r ON r.id = ur.role_id
+                     WHERE ur.user_id = u.id AND r.code = 'student')`
+    );
+  } catch (e) {
+    // user_roles 表不存在时回退到旧的 users.role 判定
+    return await query(
+      `SELECT DISTINCT u.studentId, u.name
+       FROM users u
+       JOIN user_classes uc ON uc.user_id = u.id
+       WHERE u.role = 'student'`
+    );
+  }
+};
+
+/**
+ * 计算作业名册（该作业的应交人员学号集合）
+ *
+ * 规则：
+ * 1) 管理员在作业表单里显式指定了「提交人员」(relativeStudents) → 以该名单为准；
+ * 2) 未指定（即「全部学生」）→ 班级在册学生 ∪ 该作业已有提交记录的学生。
+ *
+ * 说明：修复前未交名单直接用「当前全部 role=student 的用户」计算，
+ * 既忽略了 relativeStudents，也会把既不属于任何班级、也不在本作业名单里的
+ * 账号算成未交人员。作业创建时写入的占位记录(Unsubmitted)同样是按名册生成的，
+ * 因此各接口统一走这里，保证名单口径一致。
+ */
+const resolveAssignmentRoster = async (assignment) => {
+  let relative = assignment.relativeStudents;
+  if (typeof relative === 'string') {
+    try { relative = JSON.parse(relative || '[]'); } catch { relative = []; }
+  }
+  if (!Array.isArray(relative)) relative = [];
+
+  // 1) 显式指定了提交人员 → 只保留数据库中确实存在的学生
+  if (relative.length > 0) {
+    const placeholders = relative.map(() => '?').join(', ');
+    const rows = await query(
+      `SELECT studentId FROM users WHERE studentId IN (${placeholders})`,
+      relative
+    );
+    return rows.map(r => r.studentId);
+  }
+
+  // 2) 全部学生 → 班级在册学生 + 该作业已有提交记录的学生（兼容早期未固化名册的作业）
+  const roster = new Map();
+  for (const row of await getClassStudentRows()) {
+    roster.set(row.studentId, row.name);
+  }
+  if (assignment.id) {
+    const rows = await query('SELECT DISTINCT studentId FROM submissions WHERE assignmentId = ?', [assignment.id]);
+    for (const row of rows) {
+      if (!roster.has(row.studentId)) roster.set(row.studentId, null);
+    }
+  }
+  return [...roster.keys()];
+};
+
+/**
+ * 按学号集合取用户姓名（保持按姓名排序，与原查询一致）
+ */
+const getUsersByStudentIds = async (studentIds) => {
+  if (!Array.isArray(studentIds) || studentIds.length === 0) return [];
+  const placeholders = studentIds.map(() => '?').join(', ');
+  return await query(
+    `SELECT studentId, name FROM users WHERE studentId IN (${placeholders}) ORDER BY name`,
+    studentIds
+  );
+};
+
 // 设置定期收集作业的任务
 const setupCollectionSchedule = () => {
   // 根据配置的收集周期设置定时任务
@@ -213,16 +294,13 @@ exports.createAssignment = async (req, res) => {
       maxFileSize
     };
     
-    // 生成未提交记录（Unsubmitted）
+    // 生成未提交记录（Unsubmitted）——按作业名册生成，保证与未交名单口径一致
     try {
       await tx('BEGIN TRANSACTION');
-      let targetStudentIds = [];
-      if (Array.isArray(relativeStudents) && relativeStudents.length > 0) {
-        targetStudentIds = relativeStudents;
-      } else {
-        const students = await query('SELECT studentId FROM users WHERE role = ?', ['student']);
-        targetStudentIds = students.map(s => s.studentId);
-      }
+      const targetStudentIds = await resolveAssignmentRoster({
+        id: newId.toString(),
+        relativeStudents: Array.isArray(relativeStudents) ? relativeStudents : []
+      });
       // 获取当前最大ID一次
       const maxSubRow = await getOne('SELECT MAX(CAST(id AS INTEGER)) as maxId FROM submissions');
       let baseId = (maxSubRow?.maxId || 0);
@@ -316,21 +394,12 @@ exports.updateAssignment = async (req, res) => {
     
     if (result.changes > 0) {
       const updatedAssignment = await getOne('SELECT * FROM assignments WHERE id = ?', [req.params.id]);
-      // 解析relativeStudents以便后续使用
-      let targetStudents = [];
-      try {
-        const rs = relativeStudents !== undefined ? relativeStudents : updatedAssignment.relativeStudents;
-        targetStudents = Array.isArray(rs) ? rs : JSON.parse(rs || '[]');
-      } catch { targetStudents = []; }
 
       // 生成缺失的 Unsubmitted 提交记录（不影响主更新返回）
       try {
         await tx('BEGIN TRANSACTION');
-        // 计算目标学生集合
-        if (!Array.isArray(targetStudents) || targetStudents.length === 0) {
-          const students = await query('SELECT studentId FROM users WHERE role = ?', ['student']);
-          targetStudents = students.map(s => s.studentId);
-        }
+        // 计算目标学生集合（作业名册，与未交名单口径一致）
+        const targetStudents = await resolveAssignmentRoster(updatedAssignment);
         // 已存在的提交记录对应学生
         const existing = await query('SELECT studentId FROM submissions WHERE assignmentId = ?', [req.params.id]);
         const existingSet = new Set(existing.map(r => r.studentId));
@@ -452,23 +521,19 @@ exports.getSubmissionStatus = async (req, res) => {
       [assignmentId]
     );
 
-    // 获取所有学生（排除管理员）
-    const students = await query(
-      'SELECT studentId, name FROM users WHERE role = ?',
-      ['student']
-    );
+    // 作业名册（应交人员）
+    const roster = await resolveAssignmentRoster(assignment);
 
-    // 计算已提交和未提交人数
-    const totalStudents = students.length;
-    const submittedCount = submittedStudents.length;
+    // 计算已提交和未提交人数（只统计名册内的人员，口径与未交名单一致）
+    const totalStudents = roster.length;
+    const submittedStudentIds = new Set(submittedStudents.map(s => s.studentId));
+    const submittedCount = roster.filter(sid => submittedStudentIds.has(sid)).length;
     const unsubmittedCount = totalStudents - submittedCount;
 
-    const submittedStudentIds = new Set(submittedStudents.map(s => s.studentId));
-    const unsubmittedStudents = students
-      .filter(s => !submittedStudentIds.has(s.studentId))
-      .map(s => ({
-        studentId: s.studentId,
-        studentName: s.name
+    const unsubmittedStudents = (await getUsersByStudentIds(roster.filter(sid => !submittedStudentIds.has(sid))))
+      .map(u => ({
+        studentId: u.studentId,
+        studentName: u.name
       }));
 
     res.json({
@@ -484,17 +549,19 @@ exports.getSubmissionStatus = async (req, res) => {
   }
 };
 
-// 获取作业的学生总数
+// 获取作业的学生总数（名册人数，即应交人数）
 exports.getAssignmentUserCount=async(req,res)=>{
   try{
     const assignmentId = req.params.id;
-    const userCount = await query(
-      'SELECT COUNT(DISTINCT studentId) as count FROM submissions WHERE assignmentId = ?',
-      [assignmentId]
-    );
+    // 检查作业是否存在
+    const assignment = await getOne('SELECT * FROM assignments WHERE id = ?', [assignmentId]);
+    if (!assignment) {
+      return res.status(404).json({ message: '作业不存在' });
+    }
+    const roster = await resolveAssignmentRoster(assignment);
     res.json({
       assignmentId,
-      userCount: userCount[0].count
+      userCount: roster.length
     });
   } catch (error) {
     res.status(500).json({ message: '获取学生总数失败', error: error.message });
@@ -512,33 +579,28 @@ exports.getMissingSubmissions = async (req, res) => {
       return res.status(404).json({ message: '作业不存在' });
     }
     
+    // 作业名册（应交人员）：显式指定的「提交人员」优先，否则为班级在册学生
+    const roster = await resolveAssignmentRoster(assignment);
+
     // 获取已提交的学生ID列表
     const submittedStudentIds = await query(
       'SELECT studentId FROM submissions WHERE assignmentId = ? and status = "submitted"',
       [assignmentId]
     ).then(rows => rows.map(row => row.studentId));
-    
-    // 构建查询：获取未提交的学生
-    let queryStr = 'SELECT studentId as id, name FROM users WHERE role = ?';
-    const params = ['student'];
-    
-    if (submittedStudentIds.length > 0) {
-      queryStr += ' AND studentId NOT IN (' + submittedStudentIds.map(() => '?').join(', ') + ')';
-      params.push(...submittedStudentIds);
-    }
-    
-    queryStr += ' ORDER BY name';
-    
-    const missingStudents = await query(queryStr, params);
-    // console.log('未提交学生:', missingStudents);
+    const submittedSet = new Set(submittedStudentIds);
+
+    // 未提交 = 名册 − 已提交（不再把不属于本作业的人员算进来）
+    const missingStudentIds = roster.filter(sid => !submittedSet.has(sid));
+    const missingStudents = await getUsersByStudentIds(missingStudentIds);
     
     res.json({
       assignmentId,
       assignmentTitle: assignment.title,
       deadline: assignment.deadline,
+      totalStudents: roster.length,
       missingCount: missingStudents.length,
       missingStudents: missingStudents.map(student => ({
-        studentId: student.id,
+        studentId: student.studentId,
         studentName: student.name
       }))
     });
